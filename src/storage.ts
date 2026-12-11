@@ -2,7 +2,8 @@ import { PGlite } from "@electric-sql/pglite";
 import type { PGliteOptions } from "@electric-sql/pglite";
 import { fingerprint } from "./fingerprint.ts";
 import { decodeMarker, encodeMarker, MARKER_NAME, MAX_MARKER_BYTES } from "./marker.ts";
-import type { Kit, SyncFiles } from "./ports.ts";
+import type { Kit, KitPosix, SyncFiles } from "./ports.ts";
+import { kitPosixOf } from "./ports.ts";
 import { uniqueSuffix } from "./unique.ts";
 import { VMPostgresFS } from "./vm-fs.ts";
 import type { VmFiles } from "./vm-fs.ts";
@@ -12,7 +13,7 @@ export type StorageFiles = VmFiles & Pick<SyncFiles, "readFile" | "writeFile">;
 
 export interface StorageHost {
   readonly files: StorageFiles;
-  readonly kit: Pick<Kit, "errno" | "directory">;
+  readonly kit: Pick<Kit, "errno" | "directory"> & { readonly posix?: KitPosix };
   readonly log: (line: string) => void;
 }
 
@@ -35,6 +36,8 @@ export interface StorageOptions {
   readonly stagingDir: string;
   /** PGlite's options: the compiled WebAssembly, the file bundle and the durability of the live database. */
   readonly pglite: PGliteOptions;
+  /** Lazily compiles `initdb.wasm` only when creating or importing a new data directory. */
+  readonly compileInitdb?: () => Promise<WebAssembly.Module>;
   /** The archive a new data directory is loaded from; without it, a new data directory is initialized empty. */
   readonly source?: ImportSource;
 }
@@ -61,7 +64,14 @@ function exists(host: StorageHost, path: string): boolean {
 }
 
 function filesystem(host: StorageHost, root: string): VMPostgresFS {
-  return new VMPostgresFS(root, { files: host.files, errno: host.kit.errno, directory: host.kit.directory, log: host.log });
+  const posix = kitPosixOf(host.kit);
+  return new VMPostgresFS(root, {
+    files: host.files,
+    errno: host.kit.errno,
+    directory: host.kit.directory,
+    ...(posix === undefined ? {} : { posix }),
+    log: host.log,
+  });
 }
 
 /** Creates the directories above the data directory, flushing each new entry into its parent. */
@@ -84,9 +94,15 @@ function ensureParents(host: StorageHost, dataDir: string): void {
  * is, because it is published by one rename.
  */
 async function populate(host: StorageHost, options: StorageOptions, directory: string): Promise<"created" | "imported"> {
-  const imported = await options.source?.load();
+  const [imported, initdbWasmModule] = await Promise.all([
+    options.source?.load(),
+    options.pglite.initdbWasmModule === undefined && options.compileInitdb !== undefined
+      ? options.compileInitdb()
+      : Promise.resolve(options.pglite.initdbWasmModule),
+  ]);
   const staged = await PGlite.create({
     ...options.pglite,
+    ...(initdbWasmModule === undefined ? {} : { initdbWasmModule }),
     relaxedDurability: false,
     fs: filesystem(host, directory),
     ...(imported === undefined ? {} : { loadDataDir: imported.archive }),
@@ -120,6 +136,19 @@ function verifyMarker(host: StorageHost, dataDir: string): void {
 }
 
 /**
+ * Minimal valid empty WebAssembly module (8-byte magic + version). PGlite's `PGlite.create` eagerly
+ * falls back to `new URL("./initdb.wasm", import.meta.url)` whenever `initdbWasmModule` is falsy —
+ * even when opening an already-initialized `PGDATA` that never instantiates `initdb`. In a sandboxed
+ * module worker (`import.meta.url` is a `blob:null/...` URL), relative `new URL()` throws `Invalid URL`.
+ * Passing this 8-byte sentinel after verifying `PG_VERSION` avoids compiling `initdb.wasm` on warm starts.
+ */
+let unusedInitdbPromise: Promise<WebAssembly.Module> | undefined;
+function unusedInitdbSentinel(): Promise<WebAssembly.Module> {
+  unusedInitdbPromise ??= WebAssembly.compile(Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00));
+  return unusedInitdbPromise;
+}
+
+/**
  * Opens PGlite on the live files of the VM. A missing data directory is built next to its destination and
  * renamed into place once complete, so a crash leaves either nothing or a whole, verified database; one
  * that exists must carry the marker this module writes.
@@ -135,11 +164,20 @@ export async function openDatabase(host: StorageHost, options: StorageOptions): 
       unique: uniqueSuffix,
       populate: async directory => { built = await populate(host, options, directory); },
     });
-    if (result === "created" && built !== undefined) origin = built;
+    if (result === "created") {
+      // Flush the published data directory itself so a decoupled durable volume mounted at `dataDir`
+      // persists the adopted subtree immediately before returning.
+      host.kit.directory.sync(host.files, options.dataDir, "directory");
+      if (built !== undefined) origin = built;
+    }
     if (origin === "created") host.log(`created a new PostgreSQL database in ${options.dataDir}`);
   }
   verifyMarker(host, options.dataDir);
   const fs = filesystem(host, options.dataDir);
-  const db = await PGlite.create({ ...options.pglite, fs });
+  const db = await PGlite.create({
+    ...options.pglite,
+    initdbWasmModule: options.pglite.initdbWasmModule ?? await unusedInitdbSentinel(),
+    fs,
+  });
   return { db, fs, origin };
 }

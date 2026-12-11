@@ -74,6 +74,7 @@ describe("a new data directory", () => {
     expect(rename).toBeGreaterThan(stagingSync);
     expect(harness.ops.indexOf(`fsync:${base}`, rename)).toBeGreaterThan(rename);
     expect(harness.ops.indexOf(`fsync:${backupDir}`, rename)).toBeGreaterThan(rename);
+    expect(harness.ops.indexOf(`fsync:${dataDir}`, rename)).toBeGreaterThan(rename);
     expect(logs.join("\n")).toContain("created a new PostgreSQL database");
   });
 
