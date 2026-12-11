@@ -65,17 +65,37 @@ export default defineModule({
     const { pid } = await host.process.info();
     await ensureGuestFiles({ fs: host.fs, artifacts: host.artifacts, errno: host.kit.errno });
 
+    const readFsBundle = async (): Promise<Blob> => {
+      const artifactsObj: unknown = host.artifacts;
+      const blobFn: unknown = typeof artifactsObj === "object" && artifactsObj !== null ? Reflect.get(artifactsObj, "blob") : undefined;
+      if (typeof blobFn === "function") {
+        const candidate: unknown = Reflect.apply(blobFn, host.artifacts, ["pglite.data"]);
+        if (candidate instanceof Blob) return candidate;
+      }
+      return new Blob([await host.artifacts.bytes("pglite.data")]);
+    };
+    const [pgliteWasmModule, fsBundle, initdbWasmModule] = await Promise.all([
+      host.artifacts.compile("pglite.wasm"),
+      readFsBundle(),
+      memory ? host.artifacts.compile("initdb.wasm") : Promise.resolve(undefined),
+    ]);
     const pglite: PGliteOptions = {
       relaxedDurability: host.options.durability === "relaxed",
-      pgliteWasmModule: await host.artifacts.compile("pglite.wasm"),
-      initdbWasmModule: await host.artifacts.compile("initdb.wasm"),
-      fsBundle: new Blob([await host.artifacts.bytes("pglite.data")]),
+      pgliteWasmModule,
+      ...(initdbWasmModule === undefined ? {} : { initdbWasmModule }),
+      fsBundle,
     };
     // A memory database is PGlite's own in-memory file system: nothing is written to the VM, so creating it costs
     // a fraction of a data directory's first start, and it is gone when the service stops.
     const db = memory ? await PGlite.create({ ...pglite, relaxedDurability: false }) : (await openDatabase(
       { files: host.fs, kit: host.kit, log: line => { host.log(line); } },
-      { dataDir, stagingDir: STAGING_DIRECTORY, pglite, ...(importArchive === undefined ? {} : { source: archiveSource({ files: host.fs, errno: host.kit.errno }, importArchive) }) },
+      {
+        dataDir,
+        stagingDir: STAGING_DIRECTORY,
+        pglite,
+        compileInitdb: () => host.artifacts.compile("initdb.wasm"),
+        ...(importArchive === undefined ? {} : { source: archiveSource({ files: host.fs, errno: host.kit.errno }, importArchive) }),
+      },
     )).db;
     if (memory) host.log("created a new PostgreSQL database in memory; it is not kept");
     const version = (await db.query<{ server_version: string }>("SHOW server_version")).rows[0]?.server_version;

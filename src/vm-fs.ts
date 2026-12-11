@@ -1,16 +1,21 @@
 import { BaseFilesystem } from "@electric-sql/pglite/basefs";
 import type { FsStats } from "@electric-sql/pglite/basefs";
 import { errorText, toError } from "./errors.ts";
-import type { Descriptor, KitDirectory, KitErrno, SyncFiles } from "./ports.ts";
+import type { Descriptor, KitDirectory, KitEmscriptenPosixAdapter, KitErrno, KitPosix, SyncFiles, SyncFilesExtended } from "./ports.ts";
 
 /** The VM file operations the database files need. */
-export type VmFiles = Pick<SyncFiles, "open" | "close" | "seek" | "read" | "write" | "fsync" | "lstat" | "fstat" | "mkdir" | "rename" | "unlink" | "readdir" | "chmod" | "truncate" | "utimes">;
+export type VmFiles = Pick<
+  SyncFiles,
+  "open" | "close" | "seek" | "read" | "write" | "fsync" | "lstat" | "fstat" | "mkdir" | "rename" | "unlink" | "readdir" | "chmod" | "truncate" | "utimes"
+> & SyncFilesExtended;
 type FileStat = ReturnType<VmFiles["lstat"]>;
 
 export interface VmFsPorts {
   readonly files: VmFiles;
   readonly errno: KitErrno;
   readonly directory: KitDirectory;
+  /** Optional `@oxvm/sdk/wasm` `host.kit.posix` buffered POSIX adapter (read-ahead + write-back + OXJR 5 batch flush). */
+  readonly posix?: KitPosix;
   /** Where a flush failure that nobody awaited is reported. */
   readonly log?: (line: string) => void;
 }
@@ -42,13 +47,14 @@ interface OpenFile { readonly fd: Descriptor; path: string }
 
 /**
  * PostgreSQL's data directory as live files of the VM: every page PostgreSQL writes lands in the shared
- * Linux file system, so native programs see the same files. Paths are confined to `root`, host failures
- * become the Emscripten errno PostgreSQL's file system layer expects, and `flushSync` makes the changed
- * files durable before their directories (a rename or unlink is only as durable as its parent directory).
+ * Linux file system, so native programs see the same files. When `ports.posix` (`host.kit.posix`) is
+ * supplied by the SDK, reads, writes, metadata lookups, and `flushSync` delegate to `bufferedFs`
+ * (`mode: "exclusive"`, 64 KiB read-ahead, write-back coalescing, and single-batch `fdatasync`).
  */
 export class VMPostgresFS extends BaseFilesystem {
   readonly #root: string;
   readonly #ports: VmFsPorts;
+  readonly #buffered: KitEmscriptenPosixAdapter | undefined;
   readonly #descriptors = new Map<number, OpenFile>();
   readonly #dirty = new Set<string>();
   /** A flush that failed while nobody was waiting for it; the next change reports it. */
@@ -58,6 +64,10 @@ export class VMPostgresFS extends BaseFilesystem {
     super(root);
     this.#root = root;
     this.#ports = ports;
+    if (ports.posix !== undefined) {
+      const cache = ports.posix.bufferedFs(ports.files, { root, mode: "exclusive" });
+      this.#buffered = ports.posix.emscriptenFs(cache, { errno: ports.errno });
+    }
   }
 
   #call<T>(operation: () => T): T {
@@ -112,6 +122,7 @@ export class VMPostgresFS extends BaseFilesystem {
     this.#call(() => {
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.chmod(path, mode); return; }
       this.#ports.files.chmod(target, mode & PERMISSION_BITS);
       this.#changed(target);
     });
@@ -124,6 +135,7 @@ export class VMPostgresFS extends BaseFilesystem {
       if (Number.isNaN(accessed.getTime()) || Number.isNaN(modified.getTime())) throw new Error("Invalid database file time");
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.utimes(path, atime, mtime); return; }
       this.#ports.files.utimes(target, accessed, modified, { followLinks: true });
       this.#changed(target);
     });
@@ -134,6 +146,7 @@ export class VMPostgresFS extends BaseFilesystem {
       if (!Number.isSafeInteger(length) || length < 0) throw new Error("Invalid database file length");
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.truncate(path, length); return; }
       this.#ports.files.truncate(target, length);
       this.#changed(target);
     });
@@ -146,6 +159,7 @@ export class VMPostgresFS extends BaseFilesystem {
       const changes = (flags & (O_CREAT | O_TRUNC)) !== 0;
       if (changes) this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) return this.#buffered.open(path, mode, permissions);
       const fd = this.#ports.files.open(target, flags, permissions & PERMISSION_BITS);
       this.#descriptors.set(fd, { fd, path: target });
       if (changes) this.#changed(target);
@@ -155,23 +169,32 @@ export class VMPostgresFS extends BaseFilesystem {
 
   override close(fd: number): void {
     this.#call(() => {
+      if (this.#buffered !== undefined) { this.#buffered.close(fd); return; }
       this.#ports.files.close(this.#descriptor(fd).fd);
       this.#descriptors.delete(fd);
     });
   }
 
   override lstat(path: string): FsStats {
-    return this.#call(() => this.#stats(this.#ports.files.lstat(this.#target(path))));
+    return this.#call(() => {
+      const target = this.#target(path);
+      if (this.#buffered !== undefined) return this.#buffered.lstat(path);
+      return this.#stats(this.#ports.files.lstat(target));
+    });
   }
 
   override fstat(fd: number): FsStats {
-    return this.#call(() => this.#stats(this.#ports.files.fstat(this.#descriptor(fd).fd)));
+    return this.#call(() => {
+      if (this.#buffered !== undefined) return this.#buffered.fstat(fd);
+      return this.#stats(this.#ports.files.fstat(this.#descriptor(fd).fd));
+    });
   }
 
   override mkdir(path: string, options?: { recursive?: boolean; mode?: number }): void {
     this.#call(() => {
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.mkdir(path, options); return; }
       const mode = (options?.mode ?? 0o700) & PERMISSION_BITS;
       if (options?.recursive !== true) {
         this.#ports.files.mkdir(target, mode);
@@ -192,13 +215,18 @@ export class VMPostgresFS extends BaseFilesystem {
   }
 
   override readdir(path: string): string[] {
-    return this.#call(() => this.#ports.files.readdir(this.#target(path)).map(entry => entry.name).filter(name => name !== "." && name !== ".."));
+    return this.#call(() => {
+      const target = this.#target(path);
+      if (this.#buffered !== undefined) return this.#buffered.readdir(path);
+      return this.#ports.files.readdir(target).map(entry => entry.name).filter(name => name !== "." && name !== "..");
+    });
   }
 
   override rename(oldPath: string, newPath: string): void {
     this.#call(() => {
       this.#assertWritable();
       const from = this.#target(oldPath), to = this.#target(newPath);
+      if (this.#buffered !== undefined) { this.#buffered.rename(oldPath, newPath); return; }
       this.#ports.files.rename(from, to);
       for (const item of this.#descriptors.values()) if (item.path === from) item.path = to;
       this.#changed(from);
@@ -210,6 +238,7 @@ export class VMPostgresFS extends BaseFilesystem {
     this.#call(() => {
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.unlink(path); return; }
       this.#ports.files.unlink(target);
       this.#changed(target);
     });
@@ -219,6 +248,7 @@ export class VMPostgresFS extends BaseFilesystem {
     this.#call(() => {
       this.#assertWritable();
       const target = this.#target(path);
+      if (this.#buffered !== undefined) { this.#buffered.rmdir(path); return; }
       this.#ports.files.unlink(target, true);
       this.#changed(target);
     });
@@ -226,9 +256,12 @@ export class VMPostgresFS extends BaseFilesystem {
 
   override read(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number {
     return this.#call(() => {
+      if (this.#buffered !== undefined) return this.#buffered.read(fd, buffer, offset, length, position);
       const { fd: descriptor } = this.#descriptor(fd);
-      this.#ports.files.seek(descriptor, BigInt(position), "start");
-      const data = this.#ports.files.read(descriptor, Math.min(length, MAX_IO_BYTES));
+      const bounded = Math.min(length, MAX_IO_BYTES);
+      const data = this.#ports.files.pread !== undefined
+        ? this.#ports.files.pread(descriptor, bounded, BigInt(position))
+        : (this.#ports.files.seek(descriptor, BigInt(position), "start"), this.#ports.files.read(descriptor, bounded));
       buffer.set(data, offset);
       return data.length;
     });
@@ -237,10 +270,13 @@ export class VMPostgresFS extends BaseFilesystem {
   override write(fd: number, buffer: Uint8Array | ArrayBuffer, offset: number, length: number, position: number): number {
     return this.#call(() => {
       this.#assertWritable();
+      if (this.#buffered !== undefined) return this.#buffered.write(fd, buffer, offset, length, position);
       const item = this.#descriptor(fd);
       const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-      this.#ports.files.seek(item.fd, BigInt(position), "start");
-      const count = this.#ports.files.write(item.fd, bytes.subarray(offset, offset + Math.min(length, MAX_IO_BYTES)));
+      const slice = bytes.subarray(offset, offset + Math.min(length, MAX_IO_BYTES));
+      const count = this.#ports.files.pwrite !== undefined
+        ? this.#ports.files.pwrite(item.fd, slice, BigInt(position))
+        : (this.#ports.files.seek(item.fd, BigInt(position), "start"), this.#ports.files.write(item.fd, slice));
       this.#changed(item.path);
       return count;
     });
@@ -267,6 +303,10 @@ export class VMPostgresFS extends BaseFilesystem {
    * failure keeps everything marked as changed, so the next flush retries it.
    */
   flushSync(): void {
+    if (this.#buffered !== undefined) {
+      this.#buffered.flushSync();
+      return;
+    }
     const directories: string[] = [];
     for (const path of Array.from(this.#dirty)) {
       let stat: FileStat;
@@ -297,6 +337,10 @@ export class VMPostgresFS extends BaseFilesystem {
 
   override async closeFs(): Promise<void> {
     await this.syncToFs();
+    if (this.#buffered !== undefined) {
+      this.#buffered.closeAll();
+      return;
+    }
     for (const fd of Array.from(this.#descriptors.keys())) this.close(fd);
   }
 }
