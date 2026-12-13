@@ -15,16 +15,8 @@ export type KitErrno = Kit["errno"];
 export type KitFraming = Kit["framing"];
 export type KitDirectory = Kit["directory"];
 
-/** Positional and batched sync file extensions introduced in OxVM Userspace API 158 (OXJR 5). */
-export interface SyncFilesExtended {
-  readonly pread?: (fd: Descriptor, count: number, offset: bigint) => Uint8Array;
-  readonly pwrite?: (fd: Descriptor, bytes: Uint8Array, offset: bigint) => number;
-  readonly fdatasync?: (fd: Descriptor) => void;
-  readonly batch?: (ops: readonly unknown[]) => {
-    readonly results: readonly unknown[];
-    readonly error?: { readonly index: number; readonly errno: number };
-  };
-}
+/** Positional and batched sync file extensions introduced in OxVM Userspace API 158 (OXJR 5), optional so a narrower host still fits. */
+export type SyncFilesExtended = Partial<Pick<SyncFiles, "pread" | "pwrite" | "fdatasync" | "batch">>;
 
 /** Structural contract for `@oxvm/sdk/wasm` `host.kit.posix` (Wave 2 buffered POSIX + Emscripten adapter). */
 export interface KitBufferedPosixFs {
