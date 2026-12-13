@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { LinuxError } from "@oxvm/sdk/js-process";
-import type { NativeProcesses } from "../../src/ports.ts";
+import type { NativeProcesses, SyncFiles } from "../../src/ports.ts";
 import type { FileDescriptor, LinuxDirectoryEntry, LinuxFileStat, LinuxPath, LinuxSyncWriteOptions, LinuxTimeOptions, LinuxTimestamp, SeekOrigin } from "@oxvm/sdk/js-process";
 
 /** The VM file operations the adapter's modules use, backed by a real directory of the machine running the test. */
@@ -11,7 +11,11 @@ export interface NodeFiles {
   read(fd: FileDescriptor, count: number): Uint8Array;
   write(fd: FileDescriptor, bytes: Uint8Array, options?: LinuxSyncWriteOptions): number;
   writeAll(fd: FileDescriptor, bytes: Uint8Array, options?: LinuxSyncWriteOptions): void;
+  pread(fd: FileDescriptor, count: number, offset: bigint): Uint8Array;
+  pwrite(fd: FileDescriptor, bytes: Uint8Array, offset: bigint): number;
   fsync(fd: FileDescriptor): void;
+  fdatasync(fd: FileDescriptor): void;
+  batch(ops: readonly BatchOp[]): BatchResult;
   lstat(path: LinuxPath): LinuxFileStat;
   stat(path: LinuxPath): LinuxFileStat;
   fstat(fd: FileDescriptor): LinuxFileStat;
@@ -39,6 +43,12 @@ export interface NodeFilesHarness {
 }
 
 type ProcessId = Parameters<NativeProcesses["wait"]>[0];
+type BatchOp = Parameters<SyncFiles["batch"]>[0][number];
+type BatchResult = ReturnType<SyncFiles["batch"]>;
+type BatchStep = BatchResult["results"][number];
+
+/** The host takes at most this many operations in one file batch. */
+const MAX_BATCH_OPS = 64;
 
 function isProcessId(value: number): value is ProcessId {
   return Number.isSafeInteger(value) && value > 0;
@@ -82,10 +92,16 @@ function convert(value: fs.BigIntStats): LinuxFileStat {
   };
 }
 
-/** @param translate maps the path a program asks for to the path on this machine (identity by default). */
 /** The engine answers one read with at most 16 MiB and refuses a larger `readFile` limit; the test files do too. */
 const MAX_HOST_IO_BYTES = 16 * 1024 ** 2;
 
+/** A file offset as Node takes it; a negative one fails with EINVAL, as the host's does. */
+function position(offset: bigint): number {
+  if (offset < 0n) throw new LinuxError(22);
+  return Number(offset);
+}
+
+/** @param translate maps the path a program asks for to the path on this machine (identity by default). */
 export function createNodeFiles(translate: (path: string) => string = path => path): NodeFilesHarness {
   const real = (path: LinuxPath): string => translate(text(path));
   const positions = new Map<number, number>(), paths = new Map<number, string>();
@@ -135,6 +151,59 @@ export function createNodeFiles(translate: (path: string) => string = path => pa
         harness.syncs.push(`fsync:${path}`);
         harness.ops.push(`fsync:${path}`);
         linux(() => { fs.fsyncSync(fd); });
+      },
+      pread(fd, count, offset) {
+        if (!Number.isInteger(count) || count < 0 || count > MAX_HOST_IO_BYTES) throw new RangeError(`pread count must be an integer from 0 to ${String(MAX_HOST_IO_BYTES)}`);
+        const buffer = Buffer.alloc(count), at = position(offset);
+        const got = linux(() => fs.readSync(fd, buffer, 0, count, at));
+        return buffer.subarray(0, got);
+      },
+      pwrite(fd, bytes, offset) {
+        const at = position(offset);
+        return linux(() => fs.writeSync(fd, bytes, 0, bytes.length, at));
+      },
+      fdatasync(fd) {
+        const path = paths.get(fd) ?? String(fd);
+        if (typeof harness.failFsync === "function" ? harness.failFsync(path) : harness.failFsync) throw new Error("Injected storage flush failure");
+        harness.syncs.push(`fdatasync:${path}`);
+        harness.ops.push(`fdatasync:${path}`);
+        linux(() => { fs.fdatasyncSync(fd); });
+      },
+      batch(ops) {
+        // The host refuses a malformed batch before running any of it: an empty or oversized one, or a barrier that is not last.
+        if (ops.length === 0 || ops.length > MAX_BATCH_OPS) throw new RangeError(`A file batch takes 1 to ${String(MAX_BATCH_OPS)} operations`);
+        ops.forEach((op, index) => {
+          if ((op.kind === "fsync" || op.kind === "fdatasync") && index + 1 !== ops.length) throw new RangeError(`${op.kind} is only allowed as the final operation of a file batch`);
+        });
+        const step = (op: BatchOp): BatchStep => {
+          const files = harness.files;
+          switch (op.kind) {
+            case "open": return { kind: "open", fd: files.open(op.path, op.flags, op.mode ?? 0o666) };
+            case "close": files.close(op.fd); return { kind: "close" };
+            case "pread": return { kind: "pread", bytes: files.pread(op.fd, op.count, op.offset) };
+            case "pwrite": return { kind: "pwrite", written: files.pwrite(op.fd, op.bytes, op.offset) };
+            case "fstat": return { kind: "fstat", stat: files.fstat(op.fd) };
+            case "lstat": return { kind: "lstat", stat: files.lstat(op.path) };
+            case "ftruncate": linux(() => { fs.ftruncateSync(op.fd, Number(op.length)); }); return { kind: "ftruncate" };
+            case "fdatasync": files.fdatasync(op.fd); return { kind: "fdatasync" };
+            case "fsync": files.fsync(op.fd); return { kind: "fsync" };
+            default: {
+              const exhaustive: never = op;
+              throw new RangeError(`Unknown file batch operation ${String(exhaustive)}`);
+            }
+          }
+        };
+        // Operations run in order; the first that fails with an errno stops the batch, and the steps before it stand.
+        const results: BatchStep[] = [];
+        for (const [index, op] of ops.entries()) {
+          try {
+            results.push(step(op));
+          } catch (error: unknown) {
+            if (error instanceof LinuxError) return { results, error: { index, errno: error.errno } };
+            throw error;
+          }
+        }
+        return { results };
       },
       lstat: path => linux(() => convert(fs.lstatSync(real(path), { bigint: true }))),
       stat: path => linux(() => convert(fs.statSync(real(path), { bigint: true }))),

@@ -6,7 +6,7 @@ import { kit } from "@oxvm/sdk/wasm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { archiveSource } from "../src/archive.ts";
 import { fingerprint } from "../src/fingerprint.ts";
-import { decodeMarker } from "../src/marker.ts";
+import { decodeMarker, MARKER_NAME } from "../src/marker.ts";
 import { openDatabase } from "../src/storage.ts";
 import type { ImportSource, OpenedDatabase, StorageHost, StorageOptions } from "../src/storage.ts";
 import { createNodeFiles } from "./support/node-files.ts";
@@ -210,7 +210,9 @@ describe("durability", () => {
   });
 
   it("builds the new database strictly even when the live one is relaxed", async () => {
-    harness.failFsync = file => file.includes("/base/");
+    // PostgreSQL's durability barriers on the database being built fail (not the marker written after it): the
+    // buffered file system (`host.kit.posix`) syncs through whichever of its files is open, not each file it wrote.
+    harness.failFsync = file => file.startsWith(`${stagingDir}/`) && !file.endsWith(`/${MARKER_NAME}`);
     await expect(open({ pglite: { relaxedDurability: true } })).rejects.toThrow("Injected storage flush failure");
     expect(fs.existsSync(dataDir)).toBe(false);
   });

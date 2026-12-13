@@ -232,7 +232,7 @@ describe("reading and writing", () => {
 
   it("fails a write that makes no progress instead of looping", () => {
     const stalled = new VMPostgresFS(root, {
-      files: { ...harness.files, write: () => 0 },
+      files: { ...harness.files, write: () => 0, pwrite: () => 0 },
       errno: kit.errno,
       directory: kit.directory,
     });
@@ -259,8 +259,8 @@ describe("large transfers", () => {
     const capped = new VMPostgresFS(root, {
       files: {
         ...harness.files,
-        read(_fd, count) { counts.read.push(count); return new Uint8Array(0); },
-        write(_fd, bytes) { counts.write.push(bytes.length); return bytes.length; },
+        pread(_fd, count) { counts.read.push(count); return new Uint8Array(0); },
+        pwrite(_fd, bytes) { counts.write.push(bytes.length); return bytes.length; },
       },
       errno: kit.errno,
       directory: kit.directory,
