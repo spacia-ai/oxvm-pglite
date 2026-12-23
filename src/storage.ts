@@ -1,5 +1,6 @@
 import { PGlite } from "@electric-sql/pglite";
 import type { PGliteOptions } from "@electric-sql/pglite";
+import { startupFiles } from "./catalog-scan.ts";
 import { fingerprint } from "./fingerprint.ts";
 import { decodeMarker, encodeMarker, MARKER_NAME, MAX_MARKER_BYTES } from "./marker.ts";
 import type { Kit, KitPosix, SyncFiles } from "./ports.ts";
@@ -63,10 +64,10 @@ function exists(host: StorageHost, path: string): boolean {
   }
 }
 
-function filesystem(host: StorageHost, root: string): VMPostgresFS {
+function filesystem(host: StorageHost, root: string, files: VmFiles = host.files): VMPostgresFS {
   const posix = kitPosixOf(host.kit);
   return new VMPostgresFS(root, {
-    files: host.files,
+    files,
     errno: host.kit.errno,
     directory: host.kit.directory,
     ...(posix === undefined ? {} : { posix }),
@@ -173,11 +174,16 @@ export async function openDatabase(host: StorageHost, options: StorageOptions): 
     if (origin === "created") host.log(`created a new PostgreSQL database in ${options.dataDir}`);
   }
   verifyMarker(host, options.dataDir);
-  const fs = filesystem(host, options.dataDir);
-  const db = await PGlite.create({
-    ...options.pglite,
-    initdbWasmModule: options.pglite.initdbWasmModule ?? await unusedInitdbSentinel(),
-    fs,
-  });
-  return { db, fs, origin };
+  const scan = startupFiles(host.files, options.dataDir);
+  try {
+    const fs = filesystem(host, options.dataDir, scan.files);
+    const db = await PGlite.create({
+      ...options.pglite,
+      initdbWasmModule: options.pglite.initdbWasmModule ?? await unusedInitdbSentinel(),
+      fs,
+    });
+    return { db, fs, origin };
+  } finally {
+    scan.finish();
+  }
 }

@@ -189,6 +189,9 @@ that matters.
   the copy (tables, columns, constraints, sequences, views, a digest of every row). The archive is never changed or
   removed and is limited to 256 MiB in all. A missing, oversized or unreadable archive fails the start and leaves no data
   directory, instead of starting an empty database. Once the data directory exists the option is ignored.
+- **Startup reads.** After marker verification, hosts with file batching can read metadata for up to 64 relation
+  files at once in `global` or `base/<database OID>`. A failed batch falls back to the requested file's own lookup.
+  Writes and directory changes clear the read-ahead results. Read-ahead ends when PostgreSQL finishes opening.
 - **Durability.** Every statement's changes are made durable in the VM file system in a fixed order (changed files, then the
   directories that hold them, deepest first); a failed flush fails the statement. File times that PostgreSQL's file system
   layer restores (for example when a data directory is loaded) reach the host's `utimes` as dates to the millisecond.
