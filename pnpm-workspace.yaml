@@ -2,5 +2,5 @@ allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
   - '@electric-sql/pglite@0.5.14'
-  - '@oxvm/cli@0.0.53'
-  - '@oxvm/sdk@0.0.53'
+  - '@oxvm/cli@0.0.54'
+  - '@oxvm/sdk@0.0.54'
