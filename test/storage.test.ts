@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { kit } from "@oxvm/sdk/wasm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { archiveSource } from "../src/archive.ts";
 import { fingerprint } from "../src/fingerprint.ts";
 import { decodeMarker, MARKER_NAME } from "../src/marker.ts";
@@ -213,7 +213,15 @@ describe("durability", () => {
     // PostgreSQL's durability barriers on the database being built fail (not the marker written after it): the
     // buffered file system (`host.kit.posix`) syncs through whichever of its files is open, not each file it wrote.
     harness.failFsync = file => file.startsWith(`${stagingDir}/`) && !file.endsWith(`/${MARKER_NAME}`);
-    await expect(open({ pglite: { relaxedDurability: true } })).rejects.toThrow("Injected storage flush failure");
-    expect(fs.existsSync(dataDir)).toBe(false);
+    // The initial flush can fail even in relaxed mode. Observe the options
+    // passed to the real instance as well as the failed publication.
+    const starts = vi.spyOn(PGlite, "create");
+    try {
+      await expect(open({ pglite: { relaxedDurability: true } })).rejects.toThrow("Injected storage flush failure");
+      expect(starts.mock.calls[0]?.[0]).toMatchObject({ relaxedDurability: false });
+      expect(fs.existsSync(dataDir)).toBe(false);
+    } finally {
+      starts.mockRestore();
+    }
   });
 });

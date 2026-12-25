@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 describe("Wave 2 lazy initdb and buffered POSIX FS delegation", () => {
-  it("skips compileInitdb when opening an existing data directory", async () => {
+  it.each(["clean", "interrupted"])("skips initdb and preserves rows after a %s shutdown", async shutdown => {
     const dataDir = path.join(base, "pgdata");
     const stagingDir = path.join(base, "_oxidevm", "pgdata-migrating");
     fs.mkdirSync(path.join(base, "_oxidevm"));
@@ -40,17 +40,31 @@ describe("Wave 2 lazy initdb and buffered POSIX FS delegation", () => {
     expect(first.origin).toBe("created");
     expect(initdbCompiles).toBe(1);
     await first.db.exec("CREATE TABLE lazy_check(v int); INSERT INTO lazy_check VALUES (99);");
+    // Preserve the flushed files before clean shutdown. Reopening this copy
+    // exercises the relation scan PostgreSQL performs after interruption.
+    const interrupted = path.join(base, "interrupted");
+    if (shutdown === "interrupted") fs.cpSync(dataDir, interrupted, { recursive: true });
     await first.db.close();
 
     // Second open on existing dataDir must NOT compile initdb.wasm at all!
+    const scans: number[] = [];
+    const files = {
+      ...harness.files,
+      batch(ops: Parameters<typeof harness.files.batch>[0]) {
+        if (ops.every(op => op.kind === "lstat")) scans.push(ops.length);
+        return harness.files.batch(ops);
+      },
+    };
     const second = await openDatabase(
-      { files: harness.files, kit, log: () => undefined },
-      { dataDir, stagingDir, pglite: {}, compileInitdb },
+      { files, kit, log: () => undefined },
+      { dataDir: shutdown === "interrupted" ? interrupted : dataDir, stagingDir, pglite: {}, compileInitdb },
     );
     expect(second.origin).toBe("existing");
     expect(initdbCompiles).toBe(1);
     expect((await second.db.query("SELECT v FROM lazy_check")).rows).toEqual([{ v: 99 }]);
     await second.db.close();
+    if (shutdown === "interrupted") expect(scans.some(size => size > 1)).toBe(true);
+    expect(scans.every(size => size <= 64)).toBe(true);
   });
 
   it("delegates all PostgreSQL I/O to host.kit.posix when supplied by the SDK", async () => {
